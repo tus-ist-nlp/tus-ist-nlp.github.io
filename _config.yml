@@ -5,6 +5,7 @@ baseurl: ""
 repository: ""
 locale: "en-US"
 timezone: "Asia/Tokyo"
+future: true
 
 remote_theme: "mmistakes/minimal-mistakes@4.28.0"
 minimal_mistakes_skin: "air"
