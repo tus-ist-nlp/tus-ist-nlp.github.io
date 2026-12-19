@@ -1,6 +1,6 @@
 ---
 layout: news
-title: "Shoeisha Publishes Japanese Edition of “Domain-Specific Small Language Models”"
+title: "Professor Yamada Supervises the Japanese Edition of “Domain-Specific Small Language Models”"
 date: 2026-12-21
 lang: en
 ref: news-local-llm-book-release
