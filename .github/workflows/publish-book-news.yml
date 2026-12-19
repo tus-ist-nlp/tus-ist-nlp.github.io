@@ -1,0 +1,132 @@
+name: Publish book news on December 21, 2026
+
+on:
+  schedule:
+    # UTC. Start at 08:27 JST to allow for queueing, retry at 09:07 if needed.
+    - cron: '27 23 20 12 *'
+    - cron: '7 0 21 12 *'
+  workflow_dispatch: {}  # Read-only check, never publishes.
+
+concurrency: book-news-2026-12-21
+
+jobs:
+  release:
+    if: github.repository == 'tus-ist-nlp/tus-ist-nlp.github.io' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+      pull-requests: write
+      pages: write
+    outputs:
+      published: ${{ steps.gate.outputs.publish }}
+    steps:
+      - name: Wait for 09:00 JST and restrict publication to the release date
+        id: gate
+        if: github.event_name == 'schedule'
+        env:
+          TZ: Asia/Tokyo
+        run: |
+          [[ $(date +%F) == 2026-12-21 ]] || exit 0
+          release=$(date -d '2026-12-21 09:00' +%s)
+          wait_seconds=$(( release - $(date +%s) ))
+          if (( wait_seconds > 0 )); then sleep "$wait_seconds"; fi
+          [[ $(date +%F) == 2026-12-21 && $(date +%s) -ge $release ]]
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+
+      - name: Check the approved revision of PR 19
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: 2b1087692210c4008f02a11424c2cd06789eec01
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/19")
+          jq -e --arg sha "$EXPECTED" '
+            .base.ref == "main" and .head.ref == "codex/local-llm-book-release" and
+            .head.sha == $sha and .changed_files == 3 and
+            (.merged or (.state == "open" and .mergeable != false))
+          ' <<< "$pr"
+          jq -r '"sha=\(.head.sha)\ndraft=\(.draft)\nmerged=\(.merged)"' <<< "$pr" >> "$GITHUB_OUTPUT"
+
+      - name: Merge only the reviewed commit and request a Pages build
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.pr.outputs.sha }}
+          DRAFT: ${{ steps.pr.outputs.draft }}
+          MERGED: ${{ steps.pr.outputs.merged }}
+        run: |
+          if [[ "$MERGED" != true ]]; then
+            if [[ "$DRAFT" == true ]]; then gh pr ready 19 --repo "$GITHUB_REPOSITORY"; fi
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/19/merge" \
+              -f sha="$SHA" -f merge_method=merge | jq -e '.merged == true'
+          fi
+          # Pushes made with GITHUB_TOKEN do not trigger a branch-based Pages build.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
+
+      - name: Verify both languages on the live site
+        shell: python
+        env:
+          PUBLISHED: ${{ steps.gate.outputs.publish == 'true' || steps.pr.outputs.merged == 'true' }}
+        run: |
+          import os
+          import time
+          from urllib.request import urlopen
+
+          live = os.environ["PUBLISHED"].lower() == "true"
+          site = "https://nlp.ist.tus.ac.jp"
+          book = "https://www.shoeisha.co.jp/book/detail/9784798196060"
+          path = "news/2026/12/21/local-llm-book-release/"
+
+          def get(url):
+              with urlopen(site + url, timeout=10) as response:
+                  return response.read().decode()
+
+          def verify(lang, other, status):
+              root = f"/{lang}/"
+              for url in (root, root + "news/"):
+                  if (f'href="{root}{path}"' in get(url)) != live:
+                      raise ValueError(f"Unexpected news listing at {url}")
+              books = get(root + "publications/")
+              entry, link, _ = books.partition(book)
+              forthcoming = status in entry.rsplit("<li>", 1)[-1]
+              if not link or forthcoming != (not live):
+                  raise ValueError(f"Unexpected book status in {lang}")
+              if live:
+                  article = get(root + path)
+                  for text in (book, "2026-12-21", f'href="/{other}/{path}"'):
+                      if text not in article:
+                          raise ValueError(f"Missing {text} in {lang} article")
+
+          deadline = time.monotonic() + (900 if live else 60)
+          while True:
+              try:
+                  verify("ja", "en", "発売予定")
+                  verify("en", "ja", "Forthcoming")
+                  break
+              except (OSError, ValueError) as error:
+                  if time.monotonic() >= deadline:
+                      raise
+                  print(error, flush=True)
+                  time.sleep(20)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              if live:
+                  print(f"Published and verified: [日本語]({site}/ja/{path}) · [English]({site}/en/{path})", file=summary)
+              else:
+                  print("PR #19 verified. Both sites still show the book as forthcoming.", file=summary)
+
+  retire:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Disable this one-time schedule after publication is verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publish-book-news.yml/disable"
